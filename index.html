@@ -68,12 +68,17 @@ function h53(s){let h1=0xdeadbeef,h2=0x41c6ce57;for(let i=0;i<s.length;i++){cons
 let base=jload(K_BASE,{items:{}});if(!base.items)base.items={};
 let dirty=jload(K_DIRTY,{i:{},s:{}});if(!dirty.i)dirty.i={};if(!dirty.s)dirty.s={};
 let authorized=false,frozen=false,applying=0,booted=false,running=false,again=false,timer=null,CK=null,pendingPull=0;
+const SYNC_ORIGIN=(()=>{try{let id=sessionStorage.getItem('__3a_sync_origin');if(!id){id=(crypto.randomUUID?crypto.randomUUID():Math.random().toString(36).slice(2)+Date.now().toString(36));sessionStorage.setItem('__3a_sync_origin',id)}return id}catch(e){return Math.random().toString(36).slice(2)+Date.now().toString(36)}})();
+let realtimeConfigured=false,realtimeOn=false,realtimeStarting=false,realtimeSubscribed=false,realtimeConnected=false;
+window.__3aSyncOrigin=SYNC_ORIGIN;
+window.__3aRealtimeConnected=false;
+const setRealtimeState=connected=>{realtimeOn=connected;window.__3aRealtimeConnected=connected;window.dispatchEvent(new Event('3a:realtime-state'))};
 const status={state:'idle',msg:'',last:+lget(K_LAST)||0};
 const saveBase=()=>lset(K_BASE,JSON.stringify(base));
 const saveDirty=()=>lset(K_DIRTY,JSON.stringify(dirty));
 
 /* ---------------- change tracking ---------------- */
-function schedule(ms){if(!authorized||!booted||frozen)return;clearTimeout(timer);timer=setTimeout(()=>runSync('push'),ms==null?4000:ms)}
+function schedule(ms){if(!authorized||!booted||frozen)return;clearTimeout(timer);timer=setTimeout(()=>runSync('push'),ms==null?0:ms)}
 Storage.prototype.setItem=function(k){if(frozen&&this===L)return;const r=N.set.apply(this,arguments);if(this===L&&!internal(k))schedule();return r};
 Storage.prototype.removeItem=function(k){if(frozen&&this===L)return;const r=N.rem.apply(this,arguments);if(this===L&&!internal(k))schedule();return r};
 Storage.prototype.clear=function(){if(frozen&&this===L)return;const r=N.clr.apply(this,arguments);if(this===L)schedule();return r};
@@ -149,16 +154,33 @@ async function api(op,o){o=o||{};
  let last;
  for(let a=0;a<3;a++){
   try{
-   const r=await fetch(url,{method:o.body!=null?'POST':'GET',headers:o.body!=null?{'content-type':'text/plain'}:{},body:o.body,cache:'no-store',credentials:'same-origin'});
+   const headers={};if(o.body!=null)headers['content-type']='text/plain';
+   if(o.ifMatch)headers['if-match']=o.ifMatch;
+   if(op==='put'&&o.name==='manifest'){headers['x-sync-origin']=SYNC_ORIGIN;headers['x-sync-version']='2'}
+   const r=await fetch(url,{method:o.body!=null?'POST':'GET',headers,body:o.body,cache:'no-store',credentials:'same-origin'});
    if(r.status===404&&op==='get')return null;
    if(r.status===401){const e=new Error('Sync authorization required.');e.fatal=true;e.authRequired=true;throw e}
-   if(!r.ok){let m='';try{m=(await r.json()).error}catch(e){}const e=new Error(m||('Server error '+r.status));if(r.status<500){e.fatal=true}throw e}
-   return op==='get'?await r.text():await r.json()
+   if(!r.ok){let m='';try{m=(await r.json()).error}catch(e){}const e=new Error(m||('Server error '+r.status));if(r.status<500){e.fatal=true;e.conflict=r.status===409}throw e}
+   if(op==='get'){const text=await r.text();return o.name==='manifest'?{text,etag:r.headers.get('etag')||null}:text}
+   return await r.json()
   }catch(e){last=e;if(e.fatal)throw e;await sleep(600*(a+1))}}
  throw last}
-async function getManifest(){const t=await api('get',{name:'manifest'});if(t==null)return{items:{}};
- const m=JSON.parse(await decStr(t));if(!m.items)m.items={};return m}
-async function putManifest(m){await api('put',{name:'manifest',body:await encStr(JSON.stringify(m))})}
+async function getManifest(){const r=await api('get',{name:'manifest'});if(r==null)return{items:{},_etag:null};
+ const m=JSON.parse(await decStr(r.text));if(!m.items)m.items={};m._etag=r.etag;return m}
+async function putManifest(m){
+ for(let attempt=0;attempt<3;attempt++){
+  const body=Object.assign({},m);delete body._etag;
+  try{
+   const stored=await api('put',{name:'manifest',ifMatch:m._etag,body:await encStr(JSON.stringify(body))});
+   m._etag=stored.etag||null;return
+  }catch(e){
+   if(!e.conflict||attempt===2)throw e;
+   const latest=await getManifest(),merged=Object.assign({},latest.items);
+   Object.keys(m.items).forEach(id=>{const candidate=m.items[id],current=latest.items[id];if(!current||(+candidate.ts||0)>(+current.ts||0))merged[id]=candidate});
+   m.items=merged;m._etag=latest._etag;again=true;
+  }
+ }
+}
 async function downloadItem(ent){const parts=[];for(let i=0;i<ent.n;i++){const t=await api('get',{name:ent.b+'.'+i});if(t==null)throw new Error('A cloud file is missing.');parts.push(t)}
  return JSON.parse(await decStr(parts.join('')))}
 async function uploadItem(payload){
@@ -273,7 +295,7 @@ async function runSync(mode){
   if(e&&e.authRequired){authorized=false;setStatus('badkey','Sync authorization expired. Enter SYNC_KEY again.');if(!root)setTimeout(()=>{if(!root)askKey({err:'Sync authorization expired. Enter SYNC_KEY again.'})},0)}
   else if(e&&e.name==='OperationError'){setStatus('badkey','This sync key does not match the data in the cloud.')}
   else setStatus('error',e.message||'Sync failed.')
- }finally{running=false;if(again){again=false;schedule(1500)}}
+ }finally{running=false;if(again){again=false;schedule(0)}}
  return result}
 
 /* ---------------- UI ---------------- */
@@ -358,18 +380,63 @@ window.__cloud={
 
 /* ---------------- boot ---------------- */
 let liveOn=false;
+async function connectRealtime(){
+if(!realtimeConfigured||!authorized||realtimeOn||realtimeStarting)return;
+realtimeStarting=true;
+try{
+ const loadSdk=()=>new Promise((resolve,reject)=>{
+  if(window.Ably&&window.Ably.Realtime){resolve();return}
+  const script=document.createElement('script');script.src='https://cdn.ably.com/lib/ably.min-2.js';script.async=true;
+  script.onload=()=>window.Ably&&window.Ably.Realtime?resolve():reject(new Error('Realtime SDK unavailable.'));
+  script.onerror=()=>reject(new Error('Realtime SDK could not be loaded.'));
+  document.head.appendChild(script);
+ });
+ await loadSdk();
+ const tokenUrl=new URL('api/sync?op=realtime-token',location.href);
+ const requestToken=async()=>{
+  const response=await fetch(tokenUrl,{method:'POST',cache:'no-store',credentials:'same-origin'});
+  if(!response.ok)throw new Error('Realtime authorization failed.');
+  return response.json();
+ };
+ let first=await requestToken(),channelName=first.channel;
+ const client=new window.Ably.Realtime({
+  authCallback:async(params,callback)=>{
+   try{const response=first||await requestToken();first=null;callback(null,response.tokenRequest)}
+   catch(e){callback(e,null)}
+  }
+ });
+ const channel=client.channels.get(channelName);
+ channel.subscribe('sync-change',message=>{
+  const data=message&&message.data||{};
+  if(data.origin&&data.origin===SYNC_ORIGIN)return;
+  if(data.type==='manifest')runSync('auto');
+  else if(data.type==='prayers')window.dispatchEvent(new CustomEvent('3a:prayers-changed',{detail:{date:data.date}}));
+ },error=>{
+  realtimeSubscribed=!error;
+  if(error)console.warn('Realtime subscription failed.');
+  if(client.connection.state==='connected')realtimeConnected=true;
+  setRealtimeState(realtimeSubscribed&&realtimeConnected);
+ });
+ client.connection.on('connected',()=>{realtimeConnected=true;setRealtimeState(realtimeSubscribed);if(realtimeSubscribed)runSync('auto')});
+ client.connection.on('disconnected',()=>{realtimeConnected=false;setRealtimeState(false)});
+ client.connection.on('suspended',()=>{realtimeConnected=false;setRealtimeState(false)});
+}catch(e){realtimeSubscribed=false;realtimeConnected=false;setRealtimeState(false);console.warn('Realtime sync unavailable.')}
+finally{realtimeStarting=false}
+}
 function startLive(){if(liveOn)return;liveOn=true;
  const flush=()=>{if(authorized&&booted)runSync('push')};
  document.addEventListener('visibilitychange',()=>{if(authorized&&booted)runSync('push')});
  window.addEventListener('pagehide',()=>{if(authorized&&booted)runSync('push')});
- window.addEventListener('online',flush);
- setInterval(()=>{if(document.visibilityState==='visible')flush()},60000);
- schedule(1500)}
+window.addEventListener('online',()=>{flush();connectRealtime()});
+connectRealtime();
+setInterval(()=>{if(document.visibilityState==='visible'&&!realtimeOn)flush()},60000);
+schedule(0)}
 async function boot(){
  if(legacyKeyCleanupFailed||syncLinkCleanupFailed){setStatus('error','Could not remove a previously stored sync key from this browser.');booted=true;return}
  let ping=null;
  try{const r=await fetch(new URL('api/sync?op=ping',location.href),{cache:'no-store',credentials:'same-origin'});if(r.ok&&/json/.test(r.headers.get('content-type')||''))ping=await r.json()}catch(e){}
  if(!ping||!ping.configured){setStatus('error',ping?(ping.blobError||ping.error||'Sync is not set up on the server.'):'Offline.');booted=true;window.addEventListener('online',()=>boot(),{once:true});return}
+ realtimeConfigured=!!ping.realtimeConfigured;window.__3aRealtimeConfigured=realtimeConfigured;
  if(!ping.auth){authorized=false;booted=true;if(lget(K_SKIP)==='1'){setStatus('nokey','');return}
   await askKey({});return}
  authorized=true;
@@ -1567,6 +1634,7 @@ body.fs-app main{margin:0;width:100%;max-width:none;padding:0}
 })();
 </script>
 
+<link rel="stylesheet" href="prayers.css">
 </head>
 <body>
 <div aria-label="3A Mission lock screen" id="missionLockScreen" role="dialog">
@@ -1702,6 +1770,7 @@ body.fs-app main{margin:0;width:100%;max-width:none;padding:0}
 <button class="hs-wopen" data-home-page="clock" aria-label="Open Clock"><span class="tile"></span></button>
 <div class="hs-goalw" id="gwWidget" data-home-page="goal" role="button" tabindex="0" aria-label="Daily Goal" style="left:calc(var(--u)*31);top:calc(var(--u)*645);width:calc(var(--u)*790);height:calc(var(--u)*320)"><span class="tile"></span><div class="gw-h"><span>TODAY'S GOAL</span><em id="gwDate"></em></div><div class="gw-q" id="gwQ"></div><div class="gw-g"><button type="button" class="gw-tick" id="gwTick" aria-label="Mark goal done"></button><span id="gwGoal"></span></div></div>
 <div class="hs-dockbar"></div>
+<button class="hs-app" data-home-page="prayers" aria-label="Prayers" style="left:calc(var(--u)*1294);top:calc(var(--u)*160)"><span class="tile"><svg viewBox="0 0 120 120" aria-hidden="true"><defs><linearGradient id="prayers-icon-bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#f6bd4b"/><stop offset="1" stop-color="#b66b22"/></linearGradient></defs><rect width="120" height="120" rx="24" fill="url(#prayers-icon-bg)"/><path d="M24 89h72M31 89V55l29-21 29 21v34M45 89V64a15 15 0 0 1 30 0v25M60 34V18m0 0c-7 6-7 12 0 16 7-4 7-10 0-16Z" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="60" cy="58" r="3" fill="#fff"/></svg></span><span class="lb">Prayers</span></button>
 <button class="hs-app" data-home-page="dashboard" aria-label="Dashboard" style="left:calc(var(--u)*41);top:calc(var(--u)*1621)"><span class="tile"><svg viewBox="0 0 120 120" preserveAspectRatio="none" shape-rendering="geometricPrecision" text-rendering="geometricPrecision" aria-hidden="true"><defs><linearGradient id="i12_bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a3a40"/><stop offset="1" stop-color="#000"/></linearGradient><linearGradient id="i12_r0" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff5a7e"/><stop offset="1" stop-color="#fa0f4e"/></linearGradient><filter id="i12_s0" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="1.5" stdDeviation="1.6" flood-color="#000" flood-opacity="0.45"/></filter><linearGradient id="i12_r1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c6ff5a"/><stop offset="1" stop-color="#6bd81b"/></linearGradient><filter id="i12_s1" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="1.5" stdDeviation="1.6" flood-color="#000" flood-opacity="0.45"/></filter><linearGradient id="i12_r2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6ffbff"/><stop offset="1" stop-color="#00b6ee"/></linearGradient><filter id="i12_s2" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="1.5" stdDeviation="1.6" flood-color="#000" flood-opacity="0.45"/></filter></defs><rect width="120" height="120" fill="url(#i12_bg)"/><circle cx="60" cy="60" r="41" fill="none" stroke="#fa0f4e" stroke-opacity=".24" stroke-width="10.5"/><circle cx="60" cy="60" r="41" fill="none" stroke="url(#i12_r0)" stroke-width="10.5" stroke-linecap="round" stroke-dasharray="206.1 257.6" transform="rotate(-90 60 60)" filter="url(#i12_s0)"/><circle cx="60" cy="60" r="29.5" fill="none" stroke="#6bd81b" stroke-opacity=".24" stroke-width="10.5"/><circle cx="60" cy="60" r="29.5" fill="none" stroke="url(#i12_r1)" stroke-width="10.5" stroke-linecap="round" stroke-dasharray="126.0 185.4" transform="rotate(-90 60 60)" filter="url(#i12_s1)"/><circle cx="60" cy="60" r="18" fill="none" stroke="#00b6ee" stroke-opacity=".24" stroke-width="10.5"/><circle cx="60" cy="60" r="18" fill="none" stroke="url(#i12_r2)" stroke-width="10.5" stroke-linecap="round" stroke-dasharray="63.3 113.1" transform="rotate(-90 60 60)" filter="url(#i12_s2)"/></svg></span></button>
 <button class="hs-app" data-home-page="tasks" aria-label="To-Do" style="left:calc(var(--u)*241);top:calc(var(--u)*1621)"><span class="tile"><svg viewBox="0 0 120 120" preserveAspectRatio="none" shape-rendering="geometricPrecision" text-rendering="geometricPrecision" aria-hidden="true"><defs><linearGradient id="i13_bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#f1f1f6"/></linearGradient><linearGradient id="i13_bl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4aa8ff"/><stop offset="1" stop-color="#0a6cf0"/></linearGradient></defs><rect width="120" height="120" fill="url(#i13_bg)"/><g stroke="#e3e3e8" stroke-width="1.6"><path d="M44 46H112M44 76H112"/></g><circle cx="26" cy="31" r="10" fill="url(#i13_bl)"/><path d="M21 31l3.6 3.6 6.6-7.4" fill="none" stroke="#fff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="26" cy="61" r="9" fill="none" stroke="#ff453a" stroke-width="3.2"/><circle cx="26" cy="91" r="9" fill="none" stroke="#ff9f0a" stroke-width="3.2"/><g fill="#c7c7cc"><rect x="44" y="28" width="56" height="5.5" rx="2.7"/><rect x="44" y="58" width="56" height="5.5" rx="2.7"/><rect x="44" y="88" width="56" height="5.5" rx="2.7"/></g><g fill="#e0e0e5"><rect x="44" y="37" width="34" height="4" rx="2"/><rect x="44" y="67" width="34" height="4" rx="2"/></g></svg></span></button>
 <button class="hs-app" data-home-page="timetable" aria-label="Timetable" style="left:calc(var(--u)*441);top:calc(var(--u)*1621)"><span class="tile"><svg viewBox="0 0 120 120" preserveAspectRatio="none" shape-rendering="geometricPrecision" text-rendering="geometricPrecision" aria-hidden="true"><defs><linearGradient id="i14_bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#f0f0f5"/></linearGradient></defs><rect width="120" height="120" fill="url(#i14_bg)"/><text class="hs-calD" x="60" y="33" font-size="17" font-weight="700" fill="#ff3b30" text-anchor="middle" font-family="inherit" letter-spacing="1.2">MON</text><text class="hs-calN" x="60" y="95" font-size="68" font-weight="300" fill="#1c1c1e" text-anchor="middle" font-family="inherit" letter-spacing="-2">16</text></svg></span></button>
@@ -1714,6 +1783,7 @@ body.fs-app main{margin:0;width:100%;max-width:none;padding:0}
 <div class="brand"><div class="logo">3A</div><div><strong>3A MISSION</strong><small>A/L 2028 · COMMAND CENTER</small></div></div>
 <div class="navlabel">MAIN MENU</div>
 <div class="nav">
+<button data-page="prayers"><span class="ico">🕌</span>PRAYERS</button>
 <button class="active" data-page="dashboard"><span class="ico">▦</span>DASHBOARD</button>
 <button data-page="countdown"><span class="ico">⌛</span>COUNTDOWN</button>
 <button data-page="word"><span class="ico">✦</span>TODAY'S WORD</button>
@@ -1912,6 +1982,10 @@ body.fs-app main{margin:0;width:100%;max-width:none;padding:0}
 <section class="page" id="challenge">
 <div class="pagehead"><h2>Weekly Challenge</h2><p>සතියේ ඉලක්ක — papers, revise, focus. Complete කරලා XP ගන්න.</p></div>
 <div id="chBody"></div>
+</section>
+<section class="page" id="prayers">
+<div class="pagehead"><h2>Prayers</h2><p>Daily prayer journal · Colombo time · Friday Jumma</p></div>
+<div id="prayersApp"></div>
 </section>
 <section class="page" id="spaced">
 <div class="pagehead"><h2>Spaced Revision</h2><p>1 · 3 · 7 · 14 · 30 දවස් cycle. අද revise කළ යුතු ඒවා මෙතන.</p></div>
@@ -2519,7 +2593,7 @@ const DEFAULT_EXAM=new Date("2028-08-10T00:00:00");
 let EXAM=new Date(localStorage.getItem("mission2028CountdownTarget")||DEFAULT_EXAM.toISOString());
 if(Number.isNaN(EXAM.getTime())) EXAM=new Date(DEFAULT_EXAM);
 const $=id=>document.getElementById(id);
-const pageNames={dashboard:"Dashboard",countdown:"Countdown",word:"Today's Word",balanced:"Balanced Work",rules:"Study Rules",papers:"Past Papers With Marks",timetable:"Weekly Timetable",tasks:"Daily To-Do List",subjects:"Subject Planner",roadmap:"2028 Roadmap",notes:"My Notes",birthdays:"Birthdays",photos:"Photos",camera:"Camera",maps:"Maps",syllabus:"පාඩම් ප්‍රගතිය",marksx:"ලකුණු විශ්ලේෂණය",cards:"Flashcards",studyplus:"Study Plus",examlab:"Exam Lab",mcq:"MCQ Quiz",mistakes:"Mistake Notebook",streak:"Streak & Badges",goal:"Daily Goal",focus:"Focus Timer",formulas:"සූත්‍ර",challenge:"Weekly Challenge",spaced:"Spaced Revision",shop:"XP Shop",combinedmaths:"Combined Maths",physics:"Physics",ictnp:"ICT NP",dreamuni:"My Dream University"};
+const pageNames={dashboard:"Dashboard",countdown:"Countdown",word:"Today's Word",balanced:"Balanced Work",rules:"Study Rules",papers:"Past Papers With Marks",timetable:"Weekly Timetable",tasks:"Daily To-Do List",subjects:"Subject Planner",roadmap:"2028 Roadmap",notes:"My Notes",birthdays:"Birthdays",photos:"Photos",camera:"Camera",maps:"Maps",syllabus:"පාඩම් ප්‍රගතිය",marksx:"ලකුණු විශ්ලේෂණය",cards:"Flashcards",studyplus:"Study Plus",examlab:"Exam Lab",mcq:"MCQ Quiz",mistakes:"Mistake Notebook",streak:"Streak & Badges",goal:"Daily Goal",focus:"Focus Timer",formulas:"සූත්‍ර",challenge:"Weekly Challenge",prayers:"Prayers",spaced:"Spaced Revision",shop:"XP Shop",combinedmaths:"Combined Maths",physics:"Physics",ictnp:"ICT NP",dreamuni:"My Dream University"};
 function go(id){let current=document.querySelector(".page.active")?.id;if(current==="notes"&&id!=="notes"&&typeof lockNotes==="function")lockNotes();document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===id));document.querySelectorAll(".nav button").forEach(x=>x.classList.toggle("active",x.dataset.page===id));$("topTitle").textContent=pageNames[id]||"3A Mission";$("sidebar").classList.remove("open");if(id==="notes"&&!notesUnlocked){$("notesLocked").style.display="block";$("notesWorkspace").style.display="none";$("notesError").textContent="";setTimeout(()=>renderPinDots(),80)}window.scrollTo({top:0,behavior:"smooth"})}
 document.querySelectorAll(".nav button").forEach(b=>b.addEventListener("click",()=>go(b.dataset.page)));
 if($("menuBtn"))$("menuBtn").addEventListener("click",()=>$("sidebar").classList.toggle("open"));
@@ -8814,6 +8888,7 @@ function loadWallet(){
   if(!Array.isArray(w.badges))w.badges=[];
   if(!Array.isArray(w.inventory))w.inventory=[];
   if(!Array.isArray(w.history))w.history=[];
+  if(!Array.isArray(w.prayerAwards))w.prayerAwards=[];
   if(typeof w.total!=='number')w.total=0;
   if(typeof w.spent!=='number')w.spent=0;
   if(typeof w.claims!=='number')w.claims=0;
@@ -8842,6 +8917,16 @@ function addXP(amount,reason){
   saveWallet(w);
   return {w,neu,a};
 }
+function applyPrayerAward(award){
+  if(!award||!/^prayers:\d{4}-\d{2}-\d{2}$/.test(award.id||''))return false;
+  let w=loadWallet();
+  if(w.prayerAwards.includes(award.id))return false;
+  const amount=Math.max(0,Math.round(Number(award.amount)||0));
+  if(amount)w=addXP(amount,'Prayers · '+award.date).w;
+  w.prayerAwards.push(award.id);saveWallet(w);renderChallenge();
+  return true;
+}
+window.__challengePoints={applyPrayerAward};
 
 /* ---------- Weekly Challenge ---------- */
 const DEFAULT_GOALS=[
@@ -12246,5 +12331,6 @@ document.addEventListener('click', function(ev){
 }, true);
 })();
 </script>
+<script src="prayers.js"></script>
 </body>
 </html>

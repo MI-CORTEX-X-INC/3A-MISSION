@@ -4,6 +4,7 @@
 
    Environment variables (Vercel -> Project -> Settings -> Environment Variables):
      SYNC_KEY               the secret sync key you choose (long random text)
+     ABLY_API_KEY           optional server-only Ably key for profile-scoped live notifications
    Blob credentials are resolved by the SDK from the connected store (OIDC or
    BLOB_READ_WRITE_TOKEN).
    A PRIVATE Vercel Blob store connected to the project (Storage -> Create -> Blob -> Private).
@@ -137,10 +138,11 @@ module.exports = async (req, res) => {
       const etag = isManifest && req.headers['if-match']
         ? String(req.headers['if-match'])
         : '';
+      const versionedManifest = isManifest && req.headers['x-sync-version'] === '2';
       const stored = await put(PREFIX + name, body, {
         access: 'private',
         addRandomSuffix: false,
-        allowOverwrite: !isManifest || !!etag,
+        allowOverwrite: !versionedManifest || !!etag,
         contentType: 'text/plain',
         cacheControlMaxAge: 60,
         ...(etag ? { ifMatch: etag } : {}),
