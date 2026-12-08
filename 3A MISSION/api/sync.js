@@ -83,6 +83,24 @@ async function blobReady() {
   }
 }
 
+function blobCredentialDiagnostics() {
+  const blobStoreId = process.env.BLOB_STORE_ID || '';
+  const readWriteToken = process.env.BLOB_READ_WRITE_TOKEN || '';
+  const tokenStoreId = readWriteToken.split('_')[3] || '';
+  const normalizeStoreId = (id) => id.startsWith('store_') ? id.slice(6) : id;
+  const oidcTokenAvailable = Boolean(process.env.VERCEL_OIDC_TOKEN);
+  return {
+    credentialSource: oidcTokenAvailable && blobStoreId
+      ? 'oidc'
+      : readWriteToken ? 'read-write-token' : 'unresolved',
+    oidcTokenAvailable,
+    blobStoreIdAvailable: Boolean(blobStoreId),
+    readWriteTokenAvailable: Boolean(readWriteToken),
+    readWriteTokenStoreMatchesConfiguredStore: Boolean(tokenStoreId && blobStoreId)
+      && normalizeStoreId(tokenStoreId) === normalizeStoreId(blobStoreId),
+  };
+}
+
 function authOk(req) {
   return sessionValid(req);
 }
@@ -106,14 +124,11 @@ async function readText(pathname) {
   try {
     r = await get(pathname, { access: 'private', useCache: false });
   } catch (e) {
-    const source = process.env.VERCEL_OIDC_TOKEN && process.env.BLOB_STORE_ID
-      ? 'oidc'
-      : process.env.BLOB_READ_WRITE_TOKEN ? 'read-write-token' : 'unresolved';
     const match = /Failed to fetch blob:\s*(\d{3})\s+([A-Za-z]+)/i.exec(String((e && e.message) || ''));
     console.error(JSON.stringify({
       operation: 'private-get',
       pathname,
-      credentialSource: source,
+      ...blobCredentialDiagnostics(),
       httpStatus: match ? Number(match[1]) : null,
       error: match ? 'Failed to fetch blob: ' + match[1] + ' ' + match[2] : 'Blob SDK read failed',
     }));
@@ -137,6 +152,12 @@ module.exports = async (req, res) => {
     const url = new URL(req.url, 'http://x');
     const op = url.searchParams.get('op') || '';
     const name = url.searchParams.get('name') || '';
+    console.info(JSON.stringify({
+      apiOperation: op || 'unknown',
+      method: req.method,
+      name: name ? (NAME_RE.test(name) ? name : '[invalid]') : '',
+      ...blobCredentialDiagnostics(),
+    }));
 
     if (op === 'authorize' && req.method === 'POST') {
       const want = process.env.SYNC_KEY;
