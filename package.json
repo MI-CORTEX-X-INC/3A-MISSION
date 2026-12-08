@@ -4,6 +4,7 @@
   "private": true,
   "description": "3A Mission app with encrypted cloud sync",
   "dependencies": {
-    "@vercel/blob": "^2.6.1"
+    "@vercel/blob": "^2.6.1",
+    "ably": "^2.30.0"
   }
 }

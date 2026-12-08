@@ -11,60 +11,12 @@
 */
 const crypto = require('crypto');
 const { put, get, list, del } = require('@vercel/blob');
+const { SESSION_TTL, createSession, sessionValid, setSessionCookie, syncProfileId } = require('../lib/sync-auth');
+const { createTokenRequest, publishChange } = require('../lib/realtime');
 
 const PREFIX = '3a-sync/';
 const MAX_BODY = 4 * 1024 * 1024; /* Vercel functions accept at most ~4.5 MB per request */
 const NAME_RE = /^[A-Za-z0-9._\/-]{1,160}$/;
-const SESSION_COOKIE = '__Host-3a_sync_session';
-const SESSION_TTL = 365 * 24 * 60 * 60;
-
-function base64url(value) {
-  return Buffer.from(value).toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
-}
-
-function fromBase64url(value) {
-  return Buffer.from(value.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
-}
-
-function sessionCookie(req) {
-  const cookies = String(req.headers.cookie || '').split(';');
-  const pair = cookies.map((part) => part.trim()).find((part) => part.startsWith(SESSION_COOKIE + '='));
-  return pair ? pair.slice(SESSION_COOKIE.length + 1) : '';
-}
-
-function sessionValid(req) {
-  const secret = process.env.SYNC_KEY;
-  const token = sessionCookie(req);
-  if (!secret || !token) return false;
-  const parts = token.split('.');
-  if (parts.length !== 2) return false;
-
-  const expected = crypto.createHmac('sha256', secret).update(parts[0]).digest();
-  const actual = fromBase64url(parts[1]);
-  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return false;
-
-  try {
-    const payload = JSON.parse(fromBase64url(parts[0]).toString('utf8'));
-    return payload.v === 1 && typeof payload.sid === 'string'
-      && Number.isSafeInteger(payload.exp) && payload.exp > Math.floor(Date.now() / 1000);
-  } catch (e) {
-    return false;
-  }
-}
-
-function createSession(secret) {
-  const payload = base64url(JSON.stringify({
-    v: 1,
-    exp: Math.floor(Date.now() / 1000) + SESSION_TTL,
-    sid: crypto.randomBytes(16).toString('base64url'),
-  }));
-  const signature = base64url(crypto.createHmac('sha256', secret).update(payload).digest());
-  return payload + '.' + signature;
-}
-
-function setSessionCookie(res, value, maxAge) {
-  res.setHeader('Set-Cookie', SESSION_COOKIE + '=' + value + '; Path=/; Max-Age=' + maxAge + '; HttpOnly; Secure; SameSite=Strict');
-}
 
 function sameOrigin(req) {
   const origin = req.headers.origin;
@@ -152,6 +104,7 @@ module.exports = async (req, res) => {
         configured: !!process.env.SYNC_KEY && blob.ready,
         auth: authOk(req),
         blobConfigured: blob.ready,
+        realtimeConfigured: !!process.env.ABLY_API_KEY,
         blobError: blob.error,
       });
       return;
@@ -161,29 +114,49 @@ module.exports = async (req, res) => {
       return;
     }
     if (!authOk(req)) { res.status(401).json({ error: 'Sync authorization required.' }); return; }
-    const blob = await blobReady();
-    if (!blob.ready) { res.status(503).json({ error: blob.error }); return; }
-
+    if (op === 'realtime-token' && req.method === 'POST') {
+      if (!process.env.ABLY_API_KEY) { res.status(503).json({ error: 'Realtime notifications are not configured.' }); return; }
+      const channel = await createTokenRequest(process.env.ABLY_API_KEY, syncProfileId());
+      res.status(200).json(channel);
+      return;
+    }
     if (op === 'get') {
       if (!NAME_RE.test(name)) { res.status(400).json({ error: 'Bad name.' }); return; }
-      const text = await readText(PREFIX + name);
-      if (text == null) { res.status(404).json({ error: 'Not found.' }); return; }
+      const result = await get(PREFIX + name, { access: 'private', useCache: false });
+      if (!result || result.statusCode !== 200 || !result.stream) { res.status(404).json({ error: 'Not found.' }); return; }
+      if (name === 'manifest' && result.blob && result.blob.etag) res.setHeader('ETag', result.blob.etag);
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.status(200).send(text);
+      res.status(200).send(await new Response(result.stream).text());
       return;
     }
 
     if (op === 'put' && req.method === 'POST') {
       if (!NAME_RE.test(name)) { res.status(400).json({ error: 'Bad name.' }); return; }
       const body = await readBody(req);
-      await put(PREFIX + name, body, {
+      const isManifest = name === 'manifest';
+      const etag = isManifest && req.headers['if-match']
+        ? String(req.headers['if-match'])
+        : '';
+      const stored = await put(PREFIX + name, body, {
         access: 'private',
         addRandomSuffix: false,
-        allowOverwrite: true,
+        allowOverwrite: !isManifest || !!etag,
         contentType: 'text/plain',
         cacheControlMaxAge: 60,
+        ...(etag ? { ifMatch: etag } : {}),
       });
-      res.status(200).json({ ok: true, bytes: body.length });
+      if (isManifest && process.env.ABLY_API_KEY) {
+        try {
+          await publishChange(process.env.ABLY_API_KEY, syncProfileId(), {
+            v: 1,
+            type: 'manifest',
+            origin: String(req.headers['x-sync-origin'] || '').slice(0, 80),
+          });
+        } catch (e) {
+          console.error('Realtime manifest notification failed.');
+        }
+      }
+      res.status(200).json({ ok: true, bytes: body.length, etag: isManifest ? stored.etag : undefined });
       return;
     }
 
@@ -203,6 +176,11 @@ module.exports = async (req, res) => {
 
     res.status(400).json({ error: 'Unknown operation.' });
   } catch (e) {
+    if (e && (e.name === 'BlobPreconditionFailedError' || e.name === 'BlobAlreadyExistsError'
+      || e.status === 412 || e.status === 409)) {
+      res.status(409).json({ error: 'Manifest changed; retry with the latest version.' });
+      return;
+    }
     res.status(e && e.status ? e.status : 500).json({ error: String((e && e.message) || e) });
   }
 };
