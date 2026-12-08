@@ -4,6 +4,8 @@
 
    Environment variables (Vercel -> Project -> Settings -> Environment Variables):
      SYNC_KEY               the secret sync key you choose (long random text)
+   Blob credentials are resolved by the SDK from the connected store (OIDC or
+   BLOB_READ_WRITE_TOKEN).
    A PRIVATE Vercel Blob store connected to the project (Storage -> Create -> Blob -> Private).
    Needs @vercel/blob >= 2.6.1.
 */
@@ -13,15 +15,12 @@ const { put, get, list, del } = require('@vercel/blob');
 const PREFIX = '3a-sync/';
 const MAX_BODY = 4 * 1024 * 1024; /* Vercel functions accept at most ~4.5 MB per request */
 const NAME_RE = /^[A-Za-z0-9._\/-]{1,160}$/;
-const blobToken = process.env.BLOB_READ_WRITE_TOKEN;
-
 async function blobReady() {
-  if (!blobToken) return { ready: false, error: 'BLOB_READ_WRITE_TOKEN is missing. Connect a Vercel Blob store to this project.' };
   try {
-    await list({ prefix: PREFIX, limit: 1, token: blobToken });
+    await list({ prefix: PREFIX, limit: 1 });
     return { ready: true, error: '' };
   } catch (e) {
-    return { ready: false, error: 'Vercel Blob rejected the store token (403/credentials). Reconnect the private Blob store and redeploy.' };
+    return { ready: false, error: 'Vercel Blob access failed. Verify that this project is connected to the private Blob store with read/write access.' };
   }
 }
 
@@ -49,16 +48,16 @@ function readBody(req) {
 }
 
 async function readText(pathname) {
-  const r = await get(pathname, { access: 'private', useCache: false, token: blobToken });
+  const r = await get(pathname, { access: 'private', useCache: false });
   if (!r || r.statusCode !== 200 || !r.stream) return null;
   return await new Response(r.stream).text();
 }
 
 async function removeOne(pathname) {
-  try { await del(pathname, { token: blobToken }); return true; } catch (e) { /* fall back to url lookup */ }
-  const r = await list({ prefix: pathname, limit: 10, token: blobToken });
+  try { await del(pathname); return true; } catch (e) { /* fall back to url lookup */ }
+  const r = await list({ prefix: pathname, limit: 10 });
   const hit = r.blobs.find((x) => x.pathname === pathname);
-  if (hit) { await del(hit.url, { token: blobToken }); return true; }
+  if (hit) { await del(hit.url); return true; }
   return false;
 }
 
@@ -105,7 +104,6 @@ module.exports = async (req, res) => {
         allowOverwrite: true,
         contentType: 'text/plain',
         cacheControlMaxAge: 60,
-        token: blobToken,
       });
       res.status(200).json({ ok: true, bytes: body.length });
       return;
