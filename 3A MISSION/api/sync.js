@@ -102,7 +102,23 @@ function readBody(req) {
 }
 
 async function readText(pathname) {
-  const r = await get(pathname, { access: 'private', useCache: false });
+  let r;
+  try {
+    r = await get(pathname, { access: 'private', useCache: false });
+  } catch (e) {
+    const source = process.env.VERCEL_OIDC_TOKEN && process.env.BLOB_STORE_ID
+      ? 'oidc'
+      : process.env.BLOB_READ_WRITE_TOKEN ? 'read-write-token' : 'unresolved';
+    const match = /Failed to fetch blob:\s*(\d{3})\s+([A-Za-z]+)/i.exec(String((e && e.message) || ''));
+    console.error(JSON.stringify({
+      operation: 'private-get',
+      pathname,
+      credentialSource: source,
+      httpStatus: match ? Number(match[1]) : null,
+      error: match ? 'Failed to fetch blob: ' + match[1] + ' ' + match[2] : 'Blob SDK read failed',
+    }));
+    throw e;
+  }
   if (!r || r.statusCode !== 200 || !r.stream) return null;
   return await new Response(r.stream).text();
 }
