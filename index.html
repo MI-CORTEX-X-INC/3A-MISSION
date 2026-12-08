@@ -52,7 +52,7 @@ const N={set:Storage.prototype.setItem,rem:Storage.prototype.removeItem,clr:Stor
 const L=localStorage;
 const KNOWN={'photos3a':[{name:'p',keyPath:'id'}],'Mission2028Files':[{name:'files',keyPath:'id'}],'files3a-pdf':[{name:'f',keyPath:'id'}]};
 const PART=2400000;                               /* characters per uploaded part (server limit is ~4.4 MB) */
-const K_KEY='__3a_sync_key',K_BASE='__3a_sync_base',K_DIRTY='__3a_sync_dirty',K_LAST='__3a_sync_last',K_SKIP='__3a_sync_skip',K_RL='__3a_sync_rl';
+const K_OLD_KEY='__3a_sync_key',K_BASE='__3a_sync_base',K_DIRTY='__3a_sync_dirty',K_LAST='__3a_sync_last',K_SKIP='__3a_sync_skip',K_RL='__3a_sync_rl';
 const internal=k=>typeof k==='string'&&(k.indexOf('__3a_sync')===0||/cache/i.test(k));
 const te=new TextEncoder(),td=new TextDecoder();
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -60,18 +60,20 @@ const lget=k=>{try{return N.get.call(L,k)}catch(e){return null}};
 const lset=(k,v)=>{try{N.set.call(L,k,v)}catch(e){}};
 const ldel=k=>{try{N.rem.call(L,k)}catch(e){}};
 const jload=(k,d)=>{try{const v=JSON.parse(lget(k));return v&&typeof v==='object'?v:d}catch(e){return d}};
+const legacyKeyCleanupFailed=(()=>{try{N.rem.call(L,K_OLD_KEY);return N.get.call(L,K_OLD_KEY)!==null}catch(e){return true}})();
+let syncLinkCleanupFailed=false;
+try{if(/[#&]sync=/.test(location.hash)){history.replaceState(null,'',location.pathname+location.search);syncLinkCleanupFailed=/[#&]sync=/.test(location.hash)}}catch(e){syncLinkCleanupFailed=true}
 function h53(s){let h1=0xdeadbeef,h2=0x41c6ce57;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);h1=Math.imul(h1^c,2654435761);h2=Math.imul(h2^c,1597334677)}h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);return (4294967296*(2097151&h2)+(h1>>>0)).toString(36)+'.'+s.length}
 
-let KEY=lget(K_KEY)||'';
 let base=jload(K_BASE,{items:{}});if(!base.items)base.items={};
 let dirty=jload(K_DIRTY,{i:{},s:{}});if(!dirty.i)dirty.i={};if(!dirty.s)dirty.s={};
-let frozen=false,applying=0,booted=false,running=false,again=false,timer=null,CK=null,pendingPull=0;
-const status={state:KEY?'idle':'nokey',msg:'',last:+lget(K_LAST)||0};
+let authorized=false,frozen=false,applying=0,booted=false,running=false,again=false,timer=null,CK=null,pendingPull=0;
+const status={state:'idle',msg:'',last:+lget(K_LAST)||0};
 const saveBase=()=>lset(K_BASE,JSON.stringify(base));
 const saveDirty=()=>lset(K_DIRTY,JSON.stringify(dirty));
 
 /* ---------------- change tracking ---------------- */
-function schedule(ms){if(!KEY||!booted||frozen)return;clearTimeout(timer);timer=setTimeout(()=>runSync('push'),ms==null?4000:ms)}
+function schedule(ms){if(!authorized||!booted||frozen)return;clearTimeout(timer);timer=setTimeout(()=>runSync('push'),ms==null?4000:ms)}
 Storage.prototype.setItem=function(k){if(frozen&&this===L)return;const r=N.set.apply(this,arguments);if(this===L&&!internal(k))schedule();return r};
 Storage.prototype.removeItem=function(k){if(frozen&&this===L)return;const r=N.rem.apply(this,arguments);if(this===L&&!internal(k))schedule();return r};
 Storage.prototype.clear=function(){if(frozen&&this===L)return;const r=N.clr.apply(this,arguments);if(this===L)schedule();return r};
@@ -115,6 +117,14 @@ const openDB=(name,ver)=>new Promise((ok,no)=>{const r=ver?indexedDB.open(name,1
  r.onupgradeneeded=()=>{for(const s of KNOWN[name])if(!r.result.objectStoreNames.contains(s.name))r.result.createObjectStore(s.name,{keyPath:s.keyPath})};
  r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);r.onblocked=()=>no(new Error('database busy'))});
 const open1=async n=>{try{return await openDB(n,true)}catch(e){return await openDB(n,false)}};
+const AUTH_DB='3a_sync_auth_v1',AUTH_STORE='keys';
+function openAuthDB(){return new Promise((ok,no)=>{const r=indexedDB.open(AUTH_DB,1);
+ r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains(AUTH_STORE))r.result.createObjectStore(AUTH_STORE)};
+ r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error);r.onblocked=()=>no(new Error('sync authorization database busy'))})}
+async function loadCryptoKey(){const db=await openAuthDB();try{const tx=db.transaction(AUTH_STORE,'readonly'),done=txdone(tx),key=await rq(tx.objectStore(AUTH_STORE).get('aes'));await done;
+  return key&&key.type==='secret'&&key.algorithm&&key.algorithm.name==='AES-GCM'&&!key.extractable?key:null}finally{db.close()}}
+async function saveCryptoKey(key){const db=await openAuthDB();try{const tx=db.transaction(AUTH_STORE,'readwrite'),done=txdone(tx);tx.objectStore(AUTH_STORE).put(key,'aes');await done}finally{db.close()}}
+async function clearCryptoKey(){const db=await openAuthDB();try{const tx=db.transaction(AUTH_STORE,'readwrite'),done=txdone(tx);tx.objectStore(AUTH_STORE).delete('aes');await done}finally{db.close()}}
 async function localIdbKeys(){const out={};
  for(const d of Object.keys(KNOWN)){const db=await open1(d);try{for(const s of KNOWN[d]){
   if(!db.objectStoreNames.contains(s.name))continue;
@@ -139,9 +149,9 @@ async function api(op,o){o=o||{};
  let last;
  for(let a=0;a<3;a++){
   try{
-   const r=await fetch(url,{method:o.body!=null?'POST':'GET',headers:Object.assign({'x-sync-key':KEY},o.body!=null?{'content-type':'text/plain'}:{}),body:o.body,cache:'no-store'});
+   const r=await fetch(url,{method:o.body!=null?'POST':'GET',headers:o.body!=null?{'content-type':'text/plain'}:{},body:o.body,cache:'no-store',credentials:'same-origin'});
    if(r.status===404&&op==='get')return null;
-   if(r.status===401){const e=new Error('Wrong sync key.');e.fatal=true;throw e}
+   if(r.status===401){const e=new Error('Sync authorization required.');e.fatal=true;e.authRequired=true;throw e}
    if(!r.ok){let m='';try{m=(await r.json()).error}catch(e){}const e=new Error(m||('Server error '+r.status));if(r.status<500){e.fatal=true}throw e}
    return op==='get'?await r.text():await r.json()
   }catch(e){last=e;if(e.fatal)throw e;await sleep(600*(a+1))}}
@@ -225,11 +235,12 @@ async function applyPush(ids,snap,local,onProg){
  for(let i=0;i<garbage.length;i+=100)try{await api('del',{body:JSON.stringify(garbage.slice(i,i+100))})}catch(e){}}
 
 async function runSync(mode){
- if(!KEY)return{ok:false,reason:'nokey'};
+ if(!authorized)return{ok:false,reason:'nokey'};
  if(running){again=true;return{ok:false,reason:'busy'}}
  running=true;let result={ok:true,pulled:0,pushed:0};
  try{
-  if(!CK)CK=await deriveKey(KEY);
+  if(!CK)CK=await loadCryptoKey();
+  if(!CK)throw new Error('Local sync key unavailable. Re-authorize this browser with SYNC_KEY.');
   setStatus('syncing','Checking cloud…');
   const manifest=await getManifest();
   const pl=await plan(manifest,mode);
@@ -259,7 +270,7 @@ async function runSync(mode){
   setStatus('ok',pendingPull?'Newer data is waiting from another device.':'Up to date.');
  }catch(e){
   console.error('cloud sync',e);result={ok:false,error:e.message||String(e)};
-  if(e&&e.message==='Wrong sync key.'){setStatus('badkey','Wrong sync key.')}
+  if(e&&e.authRequired){authorized=false;setStatus('badkey','Sync authorization expired. Enter SYNC_KEY again.');if(!root)setTimeout(()=>{if(!root)askKey({err:'Sync authorization expired. Enter SYNC_KEY again.'})},0)}
   else if(e&&e.name==='OperationError'){setStatus('badkey','This sync key does not match the data in the cloud.')}
   else setStatus('error',e.message||'Sync failed.')
  }finally{running=false;if(again){again=false;schedule(1500)}}
@@ -291,7 +302,7 @@ const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',
 async function askKey(opts){
  opts=opts||{};
  await showCard('<h2>Sync key</h2><p>'+(opts.intro||'Enter your sync key once on this browser profile. Your passcode, Face ID, photos and notes will then be the same everywhere.')+'</p>'
-  +'<input id="csIn" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Your secret sync key" value="'+esc(opts.value||'')+'"><div class="csE" id="csErr">'+esc(opts.err||'')+'</div>'
+  +'<input id="csIn" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Your sync key"><div class="csE" id="csErr">'+esc(opts.err||'')+'</div>'
   +'<button id="csGo">Connect</button><button class="g" id="csSkip">'+(opts.cancel||'Not now')+'</button>');
  const inp=root.querySelector('#csIn');try{inp.focus()}catch(e){}}
 ['pointerdown','pointerup','mousedown','mouseup','touchstart','touchend','keydown','keyup','keypress','input','focusin','click'].forEach(ev=>window.addEventListener(ev,e=>{
@@ -299,69 +310,79 @@ async function askKey(opts){
  if(ev==='keydown'&&e.key==='Enter'&&e.target.id==='csIn'){e.preventDefault();doConnect()}
  if(ev==='click')onClick(e.target.closest('button,[data-cs]')||e.target,e)},true));
 async function doConnect(){
- const v=((root&&root.querySelector('#csIn'))||{}).value;const key=(v||'').trim();if(!key){setErr('Type your sync key.');return}
- KEY=key;CK=null;setErr('Checking…');
+ const input=root&&root.querySelector('#csIn');let key=((input||{}).value||'').trim();if(!key){setErr('Type your sync key.');return}
+ if(input)input.value='';
+ setErr('Checking…');
  try{
-  const pr=await fetch(new URL('api/sync?op=ping',location.href),{headers:{'x-sync-key':key},cache:'no-store'}).then(r=>r.json());
-  if(!pr.auth){KEY='';setErr('That key is not correct.');return}
-  if(!pr.configured){KEY='';setErr(pr.blobError||'Sync is not set up on the server yet.');return}
- }catch(e){KEY='';setErr('Cannot reach the server. Check your internet.');return}
- lset(K_KEY,key);ldel(K_SKIP);booted=false;
+  const authRes=await fetch(new URL('api/sync?op=authorize',location.href),{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({key}),cache:'no-store',credentials:'same-origin'});
+  const auth=await authRes.json();
+  if(!authRes.ok||!auth.authorized){key='';setErr(auth.error||'Sync authorization failed.');return}
+  CK=await deriveKey(key);
+  key='';
+  await saveCryptoKey(CK);
+  authorized=true;
+  const pingRes=await fetch(new URL('api/sync?op=ping',location.href),{cache:'no-store',credentials:'same-origin'});
+  const pr=await pingRes.json();
+  if(!pr.auth){authorized=false;setErr('Sync authorization could not be established.');return}
+  ldel(K_SKIP);booted=false;
+  if(!pr.configured){booted=true;setStatus('error',pr.blobError||'Sync is not set up on the server yet.');closeRoot();return}
+ }catch(e){key='';setErr('Cannot reach the server or store the local encryption key. Check your connection and try again.');return}
  progress('Connecting…');
  const r=await runSync('boot');
  if(r&&r.ok&&!r.pulled){booted=true;closeRoot();startLive();toast('Cloud sync is on.')}
- else if(r&&!r.ok){booted=true;await askKey({err:r.error||'Sync failed.',value:key})}}
+ else if(r&&!r.ok){booted=true;closeRoot();startLive();toast(r.error||'Sync failed.')}}
 function setErr(m){const e=root&&root.querySelector('#csErr');if(e)e.textContent=m}
 function toast(msg){whenBody(()=>{let t=document.getElementById('csToast');if(!t){t=document.createElement('div');t.id='csToast';t.style.cssText='position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 70px);transform:translateX(-50%);max-width:88vw;background:#1c1c1e;color:#fff;font:600 14px/1.4 -apple-system,system-ui,sans-serif;padding:12px 18px;border-radius:14px;box-shadow:0 8px 30px #0008;z-index:2147483647;text-align:center';document.body.appendChild(t)}
  t.textContent=msg;t.style.display='block';clearTimeout(t._t);t._t=setTimeout(()=>t.style.display='none',3500)})}
 async function onClick(el,e){
  const id=(el&&(el.id||el.getAttribute&&el.getAttribute('data-cs')))||'';
  if(id==='csGo')doConnect();
- else if(id==='csSkip'){lset(K_SKIP,'1');closeRoot();if(!KEY)setStatus('nokey','')}
+ else if(id==='csSkip'){lset(K_SKIP,'1');closeRoot();if(!authorized)setStatus('nokey','')}
  else if(id==='csBar')location.reload();
  else if(id==='sxCsNow'){toast('Syncing…');const r=await runSync('push');toast(r&&r.ok?'Synced.':(r&&r.error)||'Sync failed.')}
  else if(id==='sxCsKey')askKey({value:'',intro:'Enter the sync key for this app.',cancel:'Cancel'});
- else if(id==='sxCsOff'){KEY='';CK=null;ldel(K_KEY);ldel(K_BASE);ldel(K_DIRTY);base={items:{}};dirty={i:{},s:{}};lset(K_SKIP,'1');setStatus('nokey','');toast('Cloud sync turned off on this browser.')}
+ else if(id==='sxCsOff'){authorized=false;CK=null;await clearCryptoKey();await fetch(new URL('api/sync?op=logout',location.href),{method:'POST',cache:'no-store',credentials:'same-origin'});ldel(K_OLD_KEY);ldel(K_BASE);ldel(K_DIRTY);base={items:{}};dirty={i:{},s:{}};lset(K_SKIP,'1');setStatus('nokey','');toast('Cloud sync turned off on this browser.')}
 }
 
 /* settings panel (rendered by the Transfer Data page) */
 function ago(t){if(!t)return'never';const s=Math.round((Date.now()-t)/1000);if(s<60)return'just now';if(s<3600)return Math.round(s/60)+' min ago';if(s<86400)return Math.round(s/3600)+' h ago';return new Date(t).toLocaleDateString()}
 window.__cloud={
  settingsHTML(){
-  const on=!!KEY,msg=!on?'Not connected. Enter your sync key to keep every browser profile identical automatically.':(status.state==='badkey'?'⚠︎ '+esc(status.msg):status.state==='error'?'⚠︎ '+esc(status.msg):'Connected · last synced '+ago(status.last));
+  const on=authorized,msg=!on?'Not connected. Enter your sync key to keep every browser profile identical automatically.':(status.state==='badkey'?'⚠︎ '+esc(status.msg):status.state==='error'?'⚠︎ '+esc(status.msg):'Connected · last synced '+ago(status.last));
   return '<div class="sxT1" style="margin-top:22px">Cloud Sync</div><div class="sxF" style="margin-top:0">'+msg+'</div>'
    +(on?'<button class="sxB" id="sxCsNow" data-cs="sxCsNow">Sync now</button>':'')
-   +'<button class="sxB" id="sxCsKey" data-cs="sxCsKey">'+(on?'Change sync key…':'Enter sync key…')+'</button>'
+   +'<button class="sxB" id="sxCsKey" data-cs="sxCsKey">'+(on?'Re-authorize this browser…':'Enter sync key…')+'</button>'
    +(on?'<button class="sxB red" id="sxCsOff" data-cs="sxCsOff">Turn off on this browser</button>':'')
    +'<div class="sxF">Everything is encrypted on this device before it is uploaded. Changes are sent a few seconds after you make them and new data is checked every time you open the app.</div>'},
- status:()=>Object.assign({},status),sync:()=>runSync('push'),isOn:()=>!!KEY};
+ status:()=>Object.assign({},status),sync:()=>runSync('push'),isOn:()=>authorized};
 
 /* ---------------- boot ---------------- */
 let liveOn=false;
 function startLive(){if(liveOn)return;liveOn=true;
- const flush=()=>{if(KEY&&booted)runSync('push')};
- document.addEventListener('visibilitychange',()=>{if(KEY&&booted)runSync('push')});
- window.addEventListener('pagehide',()=>{if(KEY&&booted)runSync('push')});
+ const flush=()=>{if(authorized&&booted)runSync('push')};
+ document.addEventListener('visibilitychange',()=>{if(authorized&&booted)runSync('push')});
+ window.addEventListener('pagehide',()=>{if(authorized&&booted)runSync('push')});
  window.addEventListener('online',flush);
  setInterval(()=>{if(document.visibilityState==='visible')flush()},60000);
  schedule(1500)}
 async function boot(){
- /* link form: https://your-site/#sync=KEY  (key is removed from the address bar right away) */
- try{const m=/[#&]sync=([^&]+)/.exec(location.hash);if(m){const k=decodeURIComponent(m[1]);history.replaceState(null,'',location.pathname+location.search);if(k){lset(K_KEY,k);ldel(K_SKIP);KEY=k}}}catch(e){}
+ if(legacyKeyCleanupFailed||syncLinkCleanupFailed){setStatus('error','Could not remove a previously stored sync key from this browser.');booted=true;return}
  let ping=null;
- try{const r=await fetch(new URL('api/sync?op=ping',location.href),{headers:{'x-sync-key':KEY},cache:'no-store'});if(r.ok&&/json/.test(r.headers.get('content-type')||''))ping=await r.json()}catch(e){}
- if(!ping||!ping.configured){setStatus(KEY?'error':'nokey',ping?(ping.blobError||ping.error||'Sync is not set up on the server.'):'Offline.');booted=true;if(KEY)window.addEventListener('online',()=>runSync('boot'),{once:true});return}
- if(!KEY){booted=true;if(lget(K_SKIP)==='1'){setStatus('nokey','');return}
+ try{const r=await fetch(new URL('api/sync?op=ping',location.href),{cache:'no-store',credentials:'same-origin'});if(r.ok&&/json/.test(r.headers.get('content-type')||''))ping=await r.json()}catch(e){}
+ if(!ping||!ping.configured){setStatus('error',ping?(ping.blobError||ping.error||'Sync is not set up on the server.'):'Offline.');booted=true;window.addEventListener('online',()=>boot(),{once:true});return}
+ if(!ping.auth){authorized=false;booted=true;if(lget(K_SKIP)==='1'){setStatus('nokey','');return}
   await askKey({});return}
- if(!ping.auth){setStatus('badkey','Wrong sync key.');booted=true;await askKey({err:'The saved sync key is no longer correct.',value:KEY});return}
+ authorized=true;
+ try{CK=await loadCryptoKey()}catch(e){setStatus('error','The local sync encryption key could not be loaded.');booted=true;return}
+ if(!CK){booted=true;await askKey({intro:'Enter your existing sync key once to unlock encryption on this browser.'});return}
  let t=setTimeout(()=>progress('Checking cloud…'),700);
  const r=await runSync('boot');clearTimeout(t);
  if(r&&r.pulled)return;                                         /* page is reloading */
  booted=true;closeRoot();
- if(!r.ok&&r.error&&status.state==='badkey')await askKey({err:r.error,value:KEY});
+ if(!r.ok&&status.state==='badkey'){await clearCryptoKey();CK=null;await askKey({err:r.error||'Sync authorization expired.'})}
  else startLive()
 }
-setStatus(KEY?'idle':'nokey','');
+setStatus('idle','');
 boot().catch(e=>{console.error('cloud sync boot',e);booted=true;closeRoot()});
 })();
 </script>

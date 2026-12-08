@@ -15,6 +15,65 @@ const { put, get, list, del } = require('@vercel/blob');
 const PREFIX = '3a-sync/';
 const MAX_BODY = 4 * 1024 * 1024; /* Vercel functions accept at most ~4.5 MB per request */
 const NAME_RE = /^[A-Za-z0-9._\/-]{1,160}$/;
+const SESSION_COOKIE = '__Host-3a_sync_session';
+const SESSION_TTL = 365 * 24 * 60 * 60;
+
+function base64url(value) {
+  return Buffer.from(value).toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+function fromBase64url(value) {
+  return Buffer.from(value.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+}
+
+function sessionCookie(req) {
+  const cookies = String(req.headers.cookie || '').split(';');
+  const pair = cookies.map((part) => part.trim()).find((part) => part.startsWith(SESSION_COOKIE + '='));
+  return pair ? pair.slice(SESSION_COOKIE.length + 1) : '';
+}
+
+function sessionValid(req) {
+  const secret = process.env.SYNC_KEY;
+  const token = sessionCookie(req);
+  if (!secret || !token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+
+  const expected = crypto.createHmac('sha256', secret).update(parts[0]).digest();
+  const actual = fromBase64url(parts[1]);
+  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return false;
+
+  try {
+    const payload = JSON.parse(fromBase64url(parts[0]).toString('utf8'));
+    return payload.v === 1 && typeof payload.sid === 'string'
+      && Number.isSafeInteger(payload.exp) && payload.exp > Math.floor(Date.now() / 1000);
+  } catch (e) {
+    return false;
+  }
+}
+
+function createSession(secret) {
+  const payload = base64url(JSON.stringify({
+    v: 1,
+    exp: Math.floor(Date.now() / 1000) + SESSION_TTL,
+    sid: crypto.randomBytes(16).toString('base64url'),
+  }));
+  const signature = base64url(crypto.createHmac('sha256', secret).update(payload).digest());
+  return payload + '.' + signature;
+}
+
+function setSessionCookie(res, value, maxAge) {
+  res.setHeader('Set-Cookie', SESSION_COOKIE + '=' + value + '; Path=/; Max-Age=' + maxAge + '; HttpOnly; Secure; SameSite=Strict');
+}
+
+function sameOrigin(req) {
+  const origin = req.headers.origin;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const protocol = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+  if (!origin || !host) return false;
+  try { return new URL(origin).origin.toLowerCase() === (protocol + '://' + host).toLowerCase(); } catch (e) { return false; }
+}
+
 async function blobReady() {
   try {
     await list({ prefix: PREFIX, limit: 1 });
@@ -25,12 +84,7 @@ async function blobReady() {
 }
 
 function authOk(req) {
-  const want = process.env.SYNC_KEY;
-  const got = req.headers['x-sync-key'];
-  if (!want || !got) return false;
-  const a = Buffer.from(String(got));
-  const b = Buffer.from(String(want));
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  return sessionValid(req);
 }
 
 function readBody(req) {
@@ -68,6 +122,30 @@ module.exports = async (req, res) => {
     const op = url.searchParams.get('op') || '';
     const name = url.searchParams.get('name') || '';
 
+    if (op === 'authorize' && req.method === 'POST') {
+      const want = process.env.SYNC_KEY;
+      if (!want) { res.status(503).json({ error: 'Sync is not configured on the server (SYNC_KEY missing).' }); return; }
+      if (!sameOrigin(req)) { res.status(403).json({ error: 'Cross-origin authorization is not allowed.' }); return; }
+      const params = new URLSearchParams(await readBody(req));
+      const values = params.getAll('key');
+      const got = values.length === 1 ? values[0] : '';
+      const a = Buffer.from(got);
+      const b = Buffer.from(want);
+      if (!got || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        res.status(401).json({ error: 'Incorrect sync key.' });
+        return;
+      }
+      setSessionCookie(res, createSession(want), SESSION_TTL);
+      res.status(200).json({ authorized: true });
+      return;
+    }
+
+    if (op === 'logout' && req.method === 'POST') {
+      setSessionCookie(res, '', 0);
+      res.status(200).json({ ok: true });
+      return;
+    }
+
     if (op === 'ping') {
       const blob = await blobReady();
       res.status(200).json({
@@ -82,7 +160,7 @@ module.exports = async (req, res) => {
       res.status(503).json({ error: 'Sync is not configured on the server (SYNC_KEY missing).' });
       return;
     }
-    if (!authOk(req)) { res.status(401).json({ error: 'Wrong sync key.' }); return; }
+    if (!authOk(req)) { res.status(401).json({ error: 'Sync authorization required.' }); return; }
     const blob = await blobReady();
     if (!blob.ready) { res.status(503).json({ error: blob.error }); return; }
 
